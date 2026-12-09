@@ -38,6 +38,13 @@ from typing import Any
 import httpx
 import pandas as pd
 
+try:  # optional: honour a local .env when the CLI is run directly
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover - python-dotenv is optional at runtime
+    pass
+
 from discovery_schema import frame_to_records, map_frame
 
 DEFAULT_URL = os.getenv("R_SERVICE_URL", "http://127.0.0.1:8000").rstrip("/")

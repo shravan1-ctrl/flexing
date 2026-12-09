@@ -32,6 +32,14 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pandas as pd
+
+try:  # optional: honour a local .env when the service is run directly
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover - python-dotenv is optional at runtime
+    pass
+
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
