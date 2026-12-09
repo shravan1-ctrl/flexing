@@ -461,13 +461,17 @@ def esc(value: object) -> str:
 
 def fmt_int(value: object) -> str:
     try:
+        if pd.isna(value):
+            return "n/a"
         return f"{int(round(float(value))):,}"
     except (TypeError, ValueError):
-        return "0"
+        return "n/a"
 
 
 def fmt_pct(value: object, digits: int = 0) -> str:
     try:
+        if pd.isna(value):
+            return "n/a"
         return f"{float(value):.{digits}f}%"
     except (TypeError, ValueError):
         return "n/a"
@@ -536,10 +540,10 @@ def prepare_frame(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
         .str.replace(",", "", regex=False)
     )
     users = frame["active_users_90d"].str.replace(",", "", regex=False)
-    frame["avg_cpu_pct"] = pd.to_numeric(cpu, errors="coerce").fillna(0).clip(0, 100)
-    frame["active_users_90d"] = (
-        pd.to_numeric(users, errors="coerce").fillna(0).clip(lower=0).round().astype(int)
-    )
+    # Blank or unparseable cells stay missing (NaN) rather than becoming zero.
+    # The classifier treats them as unknown and never triggers the Retire guardrail.
+    frame["avg_cpu_pct"] = pd.to_numeric(cpu, errors="coerce").clip(0, 100)
+    frame["active_users_90d"] = pd.to_numeric(users, errors="coerce").clip(lower=0).round()
 
     if frame.empty:
         raise ValueError("The file contains no application rows.")

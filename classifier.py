@@ -568,6 +568,12 @@ def _number(value: Any, default: float = 0.0) -> float:
         return float(match.group()) if match else default
 
 
+def _has_number(row: Mapping[str, Any], column: str) -> bool:
+    """True when a numeric column actually carries a value (not blank, None or n/a)."""
+
+    return bool(re.search(r"\d", _clean(row.get(column, ""))))
+
+
 def _text(row: Mapping[str, Any]) -> str:
     return " ".join(_clean(row.get(column, "")) for column in DISCOVERY_COLUMNS).lower()
 
@@ -588,7 +594,14 @@ def _fmt_pct(value: float) -> str:
 
 
 def _is_guardrail(row: Mapping[str, Any]) -> bool:
-    """Hard rule: zero users and effectively zero compute => Retire."""
+    """Hard rule: zero users and effectively zero compute => Retire.
+
+    Both values must be genuinely supplied. A blank cell is missing data, not
+    evidence of zero utilisation, so it must never trigger decommissioning.
+    """
+
+    if not _has_number(row, "active_users_90d") or not _has_number(row, "avg_cpu_pct"):
+        return False
 
     return _number(row.get("active_users_90d"), -1) == 0 and _number(
         row.get("avg_cpu_pct"), 101
@@ -600,11 +613,15 @@ def _is_guardrail(row: Mapping[str, Any]) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def _score_row(row: Mapping[str, Any]) -> tuple[dict[str, float], dict[str, list[str]]]:
-    """Apply the deterministic rule book and return scores plus evidence."""
+def _score_row(
+    row: Mapping[str, Any],
+) -> tuple[dict[str, float], dict[str, list[str]], list[str]]:
+    """Apply the deterministic rule book and return scores, evidence and gaps."""
 
-    users = _number(row.get("active_users_90d"), 1)
-    cpu = _number(row.get("avg_cpu_pct"), 0)
+    users_known = _has_number(row, "active_users_90d")
+    cpu_known = _has_number(row, "avg_cpu_pct")
+    users = _number(row.get("active_users_90d"), 0.0) if users_known else 0.0
+    cpu = _number(row.get("avg_cpu_pct"), 0.0) if cpu_known else 0.0
     scores = dict(PRIORS)
     evidence: dict[str, list[str]] = {r: [] for r in SEVEN_RS}
 
@@ -619,29 +636,34 @@ def _score_row(row: Mapping[str, Any]) -> tuple[dict[str, float], dict[str, list
             add(rule.r, rule.weight, rule.note)
 
     # Numeric / utilisation signals ------------------------------------------------
-    if users <= 0:
-        add("Retire", 6.0, "no active users were recorded in the last 90 days")
-        if cpu <= 2:
-            add("Retire", 1.5, "compute utilisation is effectively zero")
-    elif users <= 2:
-        add("Retire", 1.5, "only a token number of users remain active")
+    # Only score signals the inventory actually provides. Missing values are
+    # recorded as gaps and are surfaced in the reasoning instead of being
+    # silently treated as zero usage.
+    if users_known:
+        if users <= 0:
+            add("Retire", 6.0, "no active users were recorded in the last 90 days")
+            if cpu_known and cpu <= 2:
+                add("Retire", 1.5, "compute utilisation is effectively zero")
+        elif users <= 2:
+            add("Retire", 1.5, "only a token number of users remain active")
 
-    if cpu >= 80:
-        add(
-            "Refactor",
-            2.5,
-            f"average CPU of {_fmt_pct(cpu)} shows the current footprint is capacity-constrained",
-        )
-    elif cpu >= 60:
-        add(
-            "Refactor",
-            1.0,
-            f"elevated average CPU of {_fmt_pct(cpu)} signals capacity pressure",
-        )
-    elif cpu < 40:
-        add("Rehost", 0.5, "utilisation is low enough to right-size on arrival")
+    if cpu_known:
+        if cpu >= 80:
+            add(
+                "Refactor",
+                2.5,
+                f"average CPU of {_fmt_pct(cpu)} shows the current footprint is capacity-constrained",
+            )
+        elif cpu >= 60:
+            add(
+                "Refactor",
+                1.0,
+                f"elevated average CPU of {_fmt_pct(cpu)} signals capacity pressure",
+            )
+        elif cpu < 40:
+            add("Rehost", 0.5, "utilisation is low enough to right-size on arrival")
 
-    if users >= 10_000:
+    if users_known and users >= 10_000:
         add(
             "Refactor",
             1.5,
@@ -653,7 +675,13 @@ def _score_row(row: Mapping[str, Any]) -> tuple[dict[str, float], dict[str, list
     if "pci" in compliance and "residency" in compliance:
         add("Retain", 1.0, "combined PCI-DSS and residency obligations narrow the landing-zone options")
 
-    return scores, evidence
+    missing: list[str] = []
+    if not users_known:
+        missing.append("active_users_90d")
+    if not cpu_known:
+        missing.append("avg_cpu_pct")
+
+    return scores, evidence, missing
 
 
 def _confidence(winner_score: float, margin: float) -> float:
@@ -668,8 +696,24 @@ def _confidence(winner_score: float, margin: float) -> float:
     return round(min(0.97, max(0.58, raw)), 2)
 
 
+def _usage_caveat(missing: Sequence[str]) -> str:
+    if not missing:
+        return ""
+    fields = " and ".join(missing)
+    verb = "was" if len(missing) == 1 else "were"
+    return (
+        f" Note: {fields} {verb} not supplied for this application, so this decision "
+        "rests on architecture and business context only and should be validated "
+        "against monitoring data before funding."
+    )
+
+
 def _build_reasoning(
-    row: Mapping[str, Any], winner: str, notes: Sequence[str], guardrail: bool
+    row: Mapping[str, Any],
+    winner: str,
+    notes: Sequence[str],
+    guardrail: bool,
+    missing: Sequence[str] = (),
 ) -> str:
     name = _clean(row.get("app_name")) or "This application"
     os_name = _clean(row.get("os")) or "an unknown OS"
@@ -705,6 +749,8 @@ def _build_reasoning(
             f" Compliance scope ({compliance}) must be carried into the target landing zone "
             "and re-validated during cutover."
         )
+    if missing:
+        reasoning += _usage_caveat(missing)
     return reasoning
 
 
@@ -746,6 +792,7 @@ def _build_risks(row: Mapping[str, Any], winner: str, guardrail: bool) -> list[s
 
 def _demo_classify(row: Mapping[str, Any]) -> dict[str, Any]:
     guardrail = _is_guardrail(row)
+    missing: list[str] = []
     if guardrail:
         winner = "Retire"
         confidence = GUARDRAIL_CONFIDENCE
@@ -754,12 +801,15 @@ def _demo_classify(row: Mapping[str, Any]) -> dict[str, Any]:
         scores["Retire"] = 99.0
         alternatives: list[dict[str, Any]] = []
     else:
-        scores, evidence = _score_row(row)
+        scores, evidence, missing = _score_row(row)
         ranked = sorted(SEVEN_RS, key=lambda r: (scores[r], PRIORS[r]), reverse=True)
         winner = ranked[0]
         runner_up = ranked[1]
         margin = scores[winner] - scores[runner_up]
         confidence = _confidence(scores[winner], margin)
+        if missing:
+            # Do not claim high confidence when the portfolio record is incomplete.
+            confidence = min(confidence, 0.70)
         notes = evidence[winner]
         alternatives = [
             {"primary_r": r, "score": round(scores[r], 2)} for r in ranked[1:3] if scores[r] > 0.4
@@ -770,7 +820,7 @@ def _demo_classify(row: Mapping[str, Any]) -> dict[str, Any]:
         "app_name": _clean(row.get("app_name")),
         "primary_r": winner,
         "confidence_score": confidence,
-        "reasoning": _build_reasoning(row, winner, notes, guardrail),
+        "reasoning": _build_reasoning(row, winner, notes, guardrail, missing),
         "migration_risks": _build_risks(row, winner, guardrail),
         "mode": "guardrail" if guardrail else "demo",
         "guardrail_applied": guardrail,
@@ -895,6 +945,15 @@ def _normalise_live_payload(payload: Mapping[str, Any], row: Mapping[str, Any]) 
     if guardrail:
         primary = "Retire"
         confidence = GUARDRAIL_CONFIDENCE
+
+    missing = [
+        column
+        for column in ("active_users_90d", "avg_cpu_pct")
+        if not _has_number(row, column)
+    ]
+    if missing and not guardrail:
+        confidence = min(confidence, 0.70)
+        reasoning = reasoning.strip() + _usage_caveat(missing)
 
     return {
         "app_id": _clean(row.get("app_id")),
