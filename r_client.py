@@ -1,0 +1,237 @@
+"""Command-line client for the 7 Rs review service.
+
+Typical use from your discovery tool::
+
+    # 1. start the service (once)
+    python r_client.py serve
+
+    # 2. classify a discovery CSV (demo engine needs no API key)
+    python r_client.py classify inventory.csv --threshold 0.9
+
+    # 3. see what needs a human decision
+    python r_client.py pending run_abc123
+
+    # 4. record a decision
+    python r_client.py review run_abc123 APP-014 --decision Rehost \
+        --reviewer "A. Architect" --comment "Validated against CMDB"
+
+    # 5. download only decided rows
+    python r_client.py export run_abc123 --out approved.csv
+
+Configuration (environment variables):
+
+    R_SERVICE_URL   base URL of the service (default http://127.0.0.1:8000)
+    R_API_KEY       optional shared secret sent as X-API-Key
+    R_LLM_API_KEY   provider key used by the service for the live agent engine
+    R_LLM_BASE_URL  optional OpenAI-compatible gateway base URL
+    R_LLM_MODEL     model name for the live engine
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+DEFAULT_URL = os.getenv("R_SERVICE_URL", "http://127.0.0.1:8000").rstrip("/")
+API_KEY = os.getenv("R_API_KEY", "")
+
+
+def _client(timeout: float = 120.0) -> httpx.Client:
+    headers = {"X-API-Key": API_KEY} if API_KEY else {}
+    return httpx.Client(base_url=DEFAULT_URL, headers=headers, timeout=timeout)
+
+
+def _fail(response: httpx.Response) -> None:
+    try:
+        detail = response.json().get("detail", response.text)
+    except Exception:  # noqa: BLE001
+        detail = response.text
+    print(f"Error {response.status_code}: {detail}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def _print_run(summary: dict[str, Any]) -> None:
+    counts = summary.get("counts", {})
+    print(f"Run:        {summary['run_id']}")
+    print(f"Engine:     {summary.get('engine')} ({summary.get('model')})")
+    print(f"Apps:       {summary.get('total')}")
+    print(f"Auto:       {counts.get('auto_approved', 0)}")
+    print(f"Pending:    {counts.get('pending_review', 0)}")
+    print(f"Reviewed:   {counts.get('approved', 0) + counts.get('overridden', 0)}")
+    print(f"Review UI:  {DEFAULT_URL}{summary.get('review_url', '/review')}")
+
+
+def cmd_health(_: argparse.Namespace) -> None:
+    with _client(10) as client:
+        response = client.get("/v1/health")
+        if response.status_code != 200:
+            _fail(response)
+        print(response.json())
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    import uvicorn
+
+    uvicorn.run(
+        "r_service:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        log_level="info",
+    )
+
+
+def cmd_classify(args: argparse.Namespace) -> None:
+    path = Path(args.csv)
+    if not path.exists():
+        raise SystemExit(f"CSV not found: {path}")
+
+    params = {
+        "engine": args.engine,
+        "threshold": args.threshold,
+        "review_all": str(args.review_all).lower(),
+        "verify": str(not args.no_verify).lower(),
+        "source": args.source,
+    }
+    with _client(900) as client:
+        response = client.post(
+            "/v1/runs/csv",
+            params=params,
+            content=path.read_bytes(),
+        )
+        if response.status_code != 200:
+            _fail(response)
+        summary = response.json()
+
+    _print_run(summary)
+    if args.json:
+        print()
+        print(response.text)
+
+
+def cmd_runs(_: argparse.Namespace) -> None:
+    with _client() as client:
+        response = client.get("/v1/runs")
+        if response.status_code != 200:
+            _fail(response)
+        for run in response.json():
+            counts = run.get("counts", {})
+            print(
+                f"{run['run_id']}  {run['created_at']}  {run['engine']:5s}  "
+                f"total={run['total']:3d}  auto={counts.get('auto_approved', 0):3d}  "
+                f"pending={counts.get('pending_review', 0):3d}"
+            )
+
+
+def cmd_pending(args: argparse.Namespace) -> None:
+    with _client() as client:
+        response = client.get(f"/v1/runs/{args.run}/apps", params={"status": "pending_review"})
+        if response.status_code != 200:
+            _fail(response)
+        items = response.json()
+
+    if not items:
+        print("Nothing pending for this run.")
+        return
+    for item in items:
+        reasons = "; ".join(item.get("review_reasons", []))
+        print(
+            f"{item['app_id']:10s} {item['app_name'][:38]:38s} "
+            f"AI={item['ai_r']:10s} {item['ai_confidence_pct']:3d}%  [{reasons}]"
+        )
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    payload = {
+        "decision": args.decision,
+        "reviewer": args.reviewer,
+        "comment": args.comment or "",
+    }
+    with _client() as client:
+        response = client.post(
+            f"/v1/runs/{args.run}/apps/{args.app_id}/review", json=payload
+        )
+        if response.status_code != 200:
+            _fail(response)
+        item = response.json()
+    print(
+        f"{item['app_id']} -> {item['final_r']} ({item['status']}) "
+        f"by {item['reviewer']} at {item['reviewed_at']}"
+    )
+
+
+def cmd_export(args: argparse.Namespace) -> None:
+    with _client() as client:
+        response = client.get(
+            f"/v1/runs/{args.run}/export",
+            params={"include_pending": str(args.include_pending).lower()},
+        )
+        if response.status_code != 200:
+            _fail(response)
+    out = Path(args.out)
+    out.write_bytes(response.content)
+    print(f"Wrote {out.resolve()} ({len(response.content):,} bytes)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="7 Rs classification + human review client",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    health = sub.add_parser("health", help="check that the service is reachable")
+    health.set_defaults(func=cmd_health)
+
+    serve = sub.add_parser("serve", help="run the service locally")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--reload", action="store_true")
+    serve.set_defaults(func=cmd_serve)
+
+    classify = sub.add_parser("classify", help="submit a discovery CSV")
+    classify.add_argument("csv")
+    classify.add_argument("--engine", choices=["demo", "live"], default="demo")
+    classify.add_argument("--threshold", type=float, default=0.9)
+    classify.add_argument("--review-all", action="store_true")
+    classify.add_argument("--no-verify", action="store_true", help="skip the verifier agent")
+    classify.add_argument("--source", default="cli")
+    classify.add_argument("--json", action="store_true", help="also print raw JSON")
+    classify.set_defaults(func=cmd_classify)
+
+    runs = sub.add_parser("runs", help="list recent runs")
+    runs.set_defaults(func=cmd_runs)
+
+    pending = sub.add_parser("pending", help="list applications awaiting review")
+    pending.add_argument("run")
+    pending.set_defaults(func=cmd_pending)
+
+    review = sub.add_parser("review", help="approve or override one application")
+    review.add_argument("run")
+    review.add_argument("app_id")
+    review.add_argument("--decision", required=True)
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--comment", default="")
+    review.set_defaults(func=cmd_review)
+
+    export = sub.add_parser("export", help="download the reviewed CSV")
+    export.add_argument("run")
+    export.add_argument("--out", default="reviewed_7rs.csv")
+    export.add_argument("--include-pending", action="store_true")
+    export.set_defaults(func=cmd_export)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
