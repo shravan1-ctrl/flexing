@@ -818,6 +818,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if uploaded_file is not None:
+    st.success(
+        f"Loaded {len(frame)} applications from {source_label}. "
+        "Results refreshed automatically - no extra action needed."
+    )
+
 if added_columns:
     st.info(
         "The upload was missing these columns, so they were defaulted: "
