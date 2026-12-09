@@ -140,6 +140,14 @@ python r_client.py serve            # http://127.0.0.1:8000, review UI at /revie
 python r_client.py classify inventory.csv --threshold 0.9
 ```
 
+If your export uses CMDB-style headers, map them without changing the file:
+
+```powershell
+python r_client.py classify export.csv `
+  --map app_id="CI Number" --map app_name="Service Name" `
+  --map avg_cpu_pct="CPU %" --map active_users_90d="Active Users"
+```
+
 Demo mode (no key) is the default and runs the deterministic rule book plus the
 human-review gate. For the agent engine, set a provider key on the service and use
 `--engine live`:

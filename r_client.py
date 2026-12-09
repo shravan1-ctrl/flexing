@@ -36,6 +36,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pandas as pd
+
+from discovery_schema import frame_to_records, map_frame
 
 DEFAULT_URL = os.getenv("R_SERVICE_URL", "http://127.0.0.1:8000").rstrip("/")
 API_KEY = os.getenv("R_API_KEY", "")
@@ -128,35 +131,70 @@ def cmd_serve(args: argparse.Namespace) -> None:
     )
 
 
+def _parse_mapping(pairs: list[str]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            raise SystemExit(
+                f"Invalid --map value {pair!r}; expected TARGET=SOURCE "
+                "(for example --map app_id=\"CI Number\")."
+            )
+        target, source = pair.split("=", 1)
+        mapping[target.strip()] = source.strip()
+    return mapping
+
+
 def cmd_classify(args: argparse.Namespace) -> None:
     path = Path(args.csv)
     if not path.exists():
         raise SystemExit(f"CSV not found: {path}")
 
-    params = {
-        "engine": args.engine,
-        "threshold": args.threshold,
-        "review_all": str(args.review_all).lower(),
-        "verify": str(not args.no_verify).lower(),
-        "source": args.source,
-    }
     with _client(900) as client:
-        response = client.post(
-            "/v1/runs/csv",
-            params=params,
-            content=path.read_bytes(),
-        )
-        if response.status_code != 200:
-            _fail(response)
-        summary = response.json()
+        if args.map:
+            raw = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False)
+            mapped, mapping = map_frame(raw, _parse_mapping(args.map))
+            response = client.post(
+                "/v1/runs",
+                json={
+                    "apps": frame_to_records(mapped),
+                    "engine": args.engine,
+                    "threshold": args.threshold,
+                    "review_all": args.review_all,
+                    "verify": not args.no_verify,
+                    "source": args.source,
+                },
+            )
+            if response.status_code != 200:
+                _fail(response)
+            summary = response.json()
+            print(f"Columns mapped: {mapping['matched_columns']}")
+            if mapping.get("added_columns"):
+                print(f"Columns defaulted: {mapping['added_columns']}")
+        else:
+            params = {
+                "engine": args.engine,
+                "threshold": args.threshold,
+                "review_all": str(args.review_all).lower(),
+                "verify": str(not args.no_verify).lower(),
+                "source": args.source,
+            }
+            response = client.post(
+                "/v1/runs/csv",
+                params=params,
+                content=path.read_bytes(),
+            )
+            if response.status_code != 200:
+                _fail(response)
+            summary = response.json()
+
+        if args.edges:
+            edges = Path(args.edges)
+            if not edges.exists():
+                raise SystemExit(f"Dependency file not found: {edges}")
+            payload = _upload_edges(client, summary["run_id"], edges)
 
     _print_run(summary)
     if args.edges:
-        edges = Path(args.edges)
-        if not edges.exists():
-            raise SystemExit(f"Dependency file not found: {edges}")
-        with _client(300) as client:
-            payload = _upload_edges(client, summary["run_id"], edges)
         print()
         _print_dependencies(payload)
     if args.json:
@@ -289,6 +327,13 @@ def build_parser() -> argparse.ArgumentParser:
     classify.add_argument("--source", default="cli")
     classify.add_argument("--json", action="store_true", help="also print raw JSON")
     classify.add_argument("--edges", help="optional dependency CSV to attach to the run")
+    classify.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        metavar="TARGET=SOURCE",
+        help="map a source header onto a schema field, e.g. --map app_id=\"CI Number\"",
+    )
     classify.set_defaults(func=cmd_classify)
 
     runs = sub.add_parser("runs", help="list recent runs")
