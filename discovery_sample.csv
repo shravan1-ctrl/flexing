@@ -1,0 +1,13 @@
+app_id,app_name,os,tech_stack,database,hosting_env,avg_cpu_pct,active_users_90d,compliance_notes,business_context
+APP-001,Legacy HR Portal,Windows Server 2012 R2,.NET 4.5,SQL Server 2012,Physical,18,450,Standard PII,"Custom HR tool; moving to Workday SaaS next quarter"
+APP-002,Core Banking Ledger,z/OS 2.4,COBOL/CICS,IBM DB2,Mainframe,72,12000,PCI-DSS & Data Residency,"Mission-critical core ledger; strict regulatory & latency lock-in"
+APP-003,Customer E-Commerce Web,Ubuntu 20.04,Node.js Monolith,PostgreSQL 12,VMware VM,85,48000,PCI-DSS,"Flagship revenue app crashing during flash sales; needs microservices & auto-scaling"
+APP-004,Warehouse Inventory App,Windows Server 2019,Java 11/Tomcat,Oracle 19c,VMware VM,42,320,Internal Only,"Stable app; want to cut Oracle license costs using managed cloud DB"
+APP-005,Old Marketing Microsite,CentOS 7,PHP 5.6/Apache,MySQL 5.5,VMware VM,1,0,None,"Campaign ended in 2023; zero traffic for 6 months; duplicate site"
+APP-006,ERP Finance Module,RHEL 8,SAP NetWeaver,SAP HANA,VMware vSphere,55,1100,SOX,"Data center lease expires in 60 days; move to VMware Cloud on AWS with zero changes"
+APP-007,Regional Billing Service,Windows Server 2016,C#/IIS,SQL Server 2016,Hyper-V VM,38,850,Standard Financial,"Tight colocation exit deadline; lift-and-shift to cloud VMs as-is"
+APP-008,Employee Helpdesk,Ubuntu 22.04,Python/Django,MySQL 8.0,VMware VM,22,900,Internal Only,"Homegrown ticketing; IT wants to replace with ServiceNow or Jira"
+APP-009,IoT Fleet Telemetry API,Ubuntu 22.04,Go/Docker Containers,TimescaleDB,On-Prem Kubernetes,64,2500,None,"Already containerized on on-prem K8s; move directly to EKS/AKS with zero code changes"
+APP-010,Legacy Flash Training,Windows Server 2008 R2,Flash/ASP Classic,MS Access,Physical,0,0,None,"Vendor defunct; replaced by new LMS last year; safe to decommission"
+APP-011,Supply Chain Analytics,RHEL 8,Java 17/Spring Boot,PostgreSQL 13,VMware VM,48,210,Internal Only,"Modern codebase; move app to managed containers and DB to managed Postgres"
+APP-012,Factory Floor PLC Controller,Windows 10 IoT,C++ Proprietary,Local SQLite,Edge Hardware,60,45,OT Safety Critical,"Controls physical assembly line robotics; requires <2ms local latency"
