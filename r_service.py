@@ -32,11 +32,16 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pandas as pd
-from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from classifier import DISCOVERY_COLUMNS, R_META, SEVEN_RS, _clean, _normalise_r, classify_application
+from dependency_map import (
+    build_dependency_report,
+    load_dependencies_frame,
+    render_graph_html,
+)
 from discovery_schema import frame_to_records, map_frame
 from r_agents import AgentConfig, classify_with_verifier
 
@@ -99,6 +104,22 @@ CREATE TABLE IF NOT EXISTS audit (
     actor TEXT NOT NULL,
     comment TEXT NOT NULL,
     at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dependency_edges (
+    run_id TEXT NOT NULL,
+    source_app_id TEXT NOT NULL,
+    target_app_id TEXT NOT NULL,
+    dependency_type TEXT NOT NULL,
+    criticality TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    PRIMARY KEY (run_id, source_app_id, target_app_id, dependency_type)
+);
+CREATE TABLE IF NOT EXISTS dependency_uploads (
+    run_id TEXT PRIMARY KEY,
+    uploaded_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    stats TEXT NOT NULL
 );
 """
 
@@ -395,6 +416,205 @@ def _recent_runs(connection: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- #
+# Dependency mapping
+# --------------------------------------------------------------------------- #
+
+
+def _run_apps_frame(connection: sqlite3.Connection, run_id: str) -> pd.DataFrame:
+    """Applications in a run, with the final decision falling back to the AI one."""
+
+    rows = connection.execute(
+        "SELECT app_id, app_name, ai_r, ai_confidence, final_r "
+        "FROM apps WHERE run_id = ? ORDER BY app_id",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        _run_summary(connection, run_id)  # raises 404 for an unknown run
+        return pd.DataFrame()
+
+    return pd.DataFrame(
+        [
+            {
+                "app_id": row["app_id"],
+                "app_name": row["app_name"],
+                "final_r": row["final_r"] or row["ai_r"],
+                "ai_r": row["ai_r"],
+                "confidence_pct": int(round(float(row["ai_confidence"]) * 100)),
+            }
+            for row in rows
+        ]
+    )
+
+
+def _dependency_edges_frame(
+    connection: sqlite3.Connection, run_id: str
+) -> pd.DataFrame:
+    rows = connection.execute(
+        "SELECT source_app_id, target_app_id, dependency_type, criticality, protocol, notes "
+        "FROM dependency_edges WHERE run_id = ? ORDER BY source_app_id, target_app_id",
+        (run_id,),
+    ).fetchall()
+    return pd.DataFrame(
+        [dict(row) for row in rows],
+        columns=[
+            "source_app_id",
+            "target_app_id",
+            "dependency_type",
+            "criticality",
+            "protocol",
+            "notes",
+        ],
+    )
+
+
+def _store_dependencies(
+    connection: sqlite3.Connection,
+    run_id: str,
+    raw: pd.DataFrame,
+    source: str,
+) -> dict[str, Any]:
+    """Validate an edge list against the run and replace its stored edges."""
+
+    apps = _run_apps_frame(connection, run_id)
+    if apps.empty:
+        raise HTTPException(status_code=422, detail="This run has no applications.")
+
+    try:
+        edges, stats = load_dependencies_frame(raw, apps["app_id"])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if edges.empty:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No valid dependency edges found. Each row needs a source_app_id and "
+                "target_app_id that exist in this run."
+            ),
+        )
+
+    known = {str(app_id) for app_id in apps["app_id"]}
+    valid = edges[
+        edges["source_app_id"].isin(known) & edges["target_app_id"].isin(known)
+    ].copy()
+    if valid.empty:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No dependency edges reference applications in this run. "
+                "Unknown IDs: " + ", ".join(stats.get("unknown_app_ids", []))
+            ),
+        )
+    if len(valid) != len(edges):
+        stats["ignored_unknown_edges"] = int(len(edges) - len(valid))
+
+    connection.execute("DELETE FROM dependency_edges WHERE run_id = ?", (run_id,))
+    for edge in valid.to_dict("records"):
+        connection.execute(
+            "INSERT INTO dependency_edges "
+            "(run_id, source_app_id, target_app_id, dependency_type, criticality, protocol, notes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                edge["source_app_id"],
+                edge["target_app_id"],
+                edge.get("dependency_type", ""),
+                edge.get("criticality", ""),
+                edge.get("protocol", ""),
+                edge.get("notes", ""),
+            ),
+        )
+    connection.execute(
+        "INSERT OR REPLACE INTO dependency_uploads (run_id, uploaded_at, source, stats) "
+        "VALUES (?, ?, ?, ?)",
+        (run_id, _now(), source, json.dumps(stats, ensure_ascii=False)),
+    )
+    return stats
+
+
+def _build_dependency_report(
+    connection: sqlite3.Connection, run_id: str
+) -> dict[str, Any] | None:
+    apps = _run_apps_frame(connection, run_id)
+    edges = _dependency_edges_frame(connection, run_id)
+    if apps.empty or edges.empty:
+        return None
+
+    report = build_dependency_report(apps, edges)
+    report["apps"].attrs["direct_edges"] = report["direct_edges"]
+    return report
+
+
+def _sequence_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for row in frame.to_dict("records"):
+        records.append(
+            {
+                "sequence": int(row["sequence"]),
+                "app_id": str(row["app_id"]),
+                "app_name": str(row["app_name"]),
+                "final_r": str(row["final_r"]),
+                "confidence_pct": int(row["confidence_pct"]),
+                "dependency_level": int(row["dependency_level"]),
+                "direct_dependencies": int(row["direct_dependencies"]),
+                "direct_dependents": int(row["direct_dependents"]),
+                "transitive_dependents": int(row["transitive_dependents"]),
+                "cycle_member": bool(row["cycle_member"]),
+                "retire_blocked": bool(row["retire_blocked"]),
+            }
+        )
+    return records
+
+
+def _dependency_payload(
+    connection: sqlite3.Connection, run_id: str
+) -> dict[str, Any] | None:
+    report = _build_dependency_report(connection, run_id)
+    if report is None:
+        return None
+
+    upload = connection.execute(
+        "SELECT uploaded_at, source, stats FROM dependency_uploads WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+
+    summary = dict(report["summary"])
+    summary["top_dependency_hubs"] = [
+        {
+            "app_id": str(hub["app_id"]),
+            "app_name": str(hub["app_name"]),
+            "transitive_dependents": int(hub["transitive_dependents"]),
+        }
+        for hub in summary["top_dependency_hubs"]
+    ]
+    summary["retire_blocked"] = [
+        {
+            "app_id": str(item["app_id"]),
+            "app_name": str(item["app_name"]),
+            "active_dependents": str(item["active_dependents"]),
+        }
+        for item in summary["retire_blocked"]
+    ]
+
+    stats: dict[str, Any] = {}
+    if upload is not None:
+        try:
+            stats = json.loads(upload["stats"])
+        except json.JSONDecodeError:
+            stats = {}
+
+    return {
+        "run_id": run_id,
+        "present": True,
+        "uploaded_at": upload["uploaded_at"] if upload else None,
+        "source": upload["source"] if upload else "",
+        "stats": stats,
+        "summary": summary,
+        "sequence": _sequence_records(report["apps"]),
+    }
+
+
+# --------------------------------------------------------------------------- #
 # JSON API
 # --------------------------------------------------------------------------- #
 
@@ -525,6 +745,115 @@ async def create_run_csv(
     return summary
 
 
+@app.post("/v1/runs/{run_id}/dependencies", dependencies=[Depends(require_key)])
+async def upload_dependencies(
+    run_id: str,
+    request: Request,
+    source: str = "api",
+) -> dict[str, Any]:
+    """Upload or replace the dependency edge list for a run.
+
+    Accepts a CSV body (common source/target header aliases are mapped) or a JSON
+    body of the form ``{"edges": [{"source_app_id": ..., "target_app_id": ...}]}``.
+    """
+
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=422, detail="Empty dependency payload.")
+
+    content_type = request.headers.get("content-type", "")
+    try:
+        if "json" in content_type:
+            payload = json.loads(raw.decode("utf-8"))
+            records = payload.get("edges", payload) if isinstance(payload, dict) else payload
+            if not isinstance(records, list):
+                raise ValueError("JSON body must be a list of edges or {'edges': [...]}")
+            frame = pd.DataFrame(records)
+        else:
+            frame = pd.read_csv(
+                io.StringIO(raw.decode("utf-8-sig")), keep_default_na=False
+            )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=422, detail=f"Could not parse dependency payload: {exc}"
+        ) from exc
+
+    with db() as connection:
+        _store_dependencies(connection, run_id, frame, source)
+        result = _dependency_payload(connection, run_id)
+
+    return result or {"run_id": run_id, "present": False}
+
+
+@app.get("/v1/runs/{run_id}/dependencies", dependencies=[Depends(require_key)])
+def get_dependencies(run_id: str) -> dict[str, Any]:
+    with db() as connection:
+        result = _dependency_payload(connection, run_id)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No dependency edges uploaded for {run_id}.",
+        )
+    return result
+
+
+def _dependency_csv_response(run_id: str) -> Response:
+    with db() as connection:
+        report = _build_dependency_report(connection, run_id)
+        if report is None:
+            _run_summary(connection, run_id)
+            raise HTTPException(
+                status_code=404,
+                detail=f"No dependency edges uploaded for {run_id}.",
+            )
+        text = report["apps"].to_csv(index=False)
+
+    return Response(
+        content="\ufeff" + text,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{run_id}_dependency_report.csv"'
+        },
+    )
+
+
+def _dependency_map_response(run_id: str) -> HTMLResponse:
+    with db() as connection:
+        report = _build_dependency_report(connection, run_id)
+        if report is None:
+            _run_summary(connection, run_id)
+            raise HTTPException(
+                status_code=404,
+                detail=f"No dependency edges uploaded for {run_id}.",
+            )
+        html_text = render_graph_html(
+            report["apps"],
+            f"Application dependency map · {run_id}",
+            edges=report["direct_edges"],
+        )
+    return HTMLResponse(html_text)
+
+
+@app.get("/v1/runs/{run_id}/dependencies/export", dependencies=[Depends(require_key)])
+def export_dependencies(run_id: str) -> Response:
+    return _dependency_csv_response(run_id)
+
+
+@app.get("/review/{run_id}/dependencies/export")
+def review_export_dependencies(run_id: str) -> Response:
+    return _dependency_csv_response(run_id)
+
+
+@app.get("/v1/runs/{run_id}/dependencies/map", response_class=HTMLResponse)
+def dependency_map(run_id: str) -> HTMLResponse:
+    return _dependency_map_response(run_id)
+
+
+@app.get("/review/{run_id}/dependencies/map", response_class=HTMLResponse)
+def review_dependency_map(run_id: str) -> HTMLResponse:
+    return _dependency_map_response(run_id)
+
+
 @app.post("/v1/runs/{run_id}/apps/{app_id}/review", dependencies=[Depends(require_key)])
 def review_application(run_id: str, app_id: str, request: ReviewRequest) -> dict[str, Any]:
     with db() as connection:
@@ -545,6 +874,15 @@ def _export_rows(connection: sqlite3.Connection, run_id: str, include_pending: b
 
 @app.get("/v1/runs/{run_id}/export", dependencies=[Depends(require_key)])
 def export_run(run_id: str, include_pending: bool = False) -> Response:
+    return _reviewed_csv_response(run_id, include_pending)
+
+
+@app.get("/review/{run_id}/export")
+def review_export(run_id: str, include_pending: bool = False) -> Response:
+    return _reviewed_csv_response(run_id, include_pending)
+
+
+def _reviewed_csv_response(run_id: str, include_pending: bool) -> Response:
     with db() as connection:
         items = _export_rows(connection, run_id, include_pending)
 
@@ -679,7 +1017,11 @@ def review_index() -> HTMLResponse:
     )
 
 
-def _review_card(item: dict[str, Any], run_id: str) -> str:
+def _review_card(
+    item: dict[str, Any],
+    run_id: str,
+    impact: dict[str, Any] | None = None,
+) -> str:
     payload = item.get("payload", {})
     verifier = ""
     if item.get("verifier_r") is not None:
@@ -722,6 +1064,21 @@ def _review_card(item: dict[str, Any], run_id: str) -> str:
         f"<span><b>{label}:</b> {html.escape(str(value))}</span>" for label, value in facts
     )
 
+    impact_html = ""
+    if impact:
+        direct = int(impact.get("direct_dependencies", 0))
+        dependents = int(impact.get("transitive_dependents", 0))
+        if direct or dependents:
+            impact_html = (
+                f'<div class="muted">Dependency impact: depends on {direct} app(s) · '
+                f"{dependents} app(s) depend on this service (blast radius)</div>"
+            )
+        if impact.get("retire_blocked"):
+            impact_html += (
+                '<div class="reason"><b>Retirement blocked:</b> active applications '
+                "still depend on this service.</div>"
+            )
+
     return f"""<div class="card">
 <h2>{html.escape(item['app_id'])} · {html.escape(item['app_name'])}</h2>
 <div class="muted">AI confidence {item['ai_confidence_pct']}%</div>
@@ -729,6 +1086,7 @@ def _review_card(item: dict[str, Any], run_id: str) -> str:
 <div class="facts">{facts_html}</div>
 <div class="muted"><b>Reasoning:</b> {html.escape(item['ai_reasoning'])}</div>
 <div style="margin-top:10px;">{risks}</div>
+{impact_html}
 {verifier}
 {error}
 <div class="reason"><b>Needs human review:</b>{reasons}</div>
@@ -741,6 +1099,92 @@ def _review_card(item: dict[str, Any], run_id: str) -> str:
 </div>"""
 
 
+def _dependency_panel(run_id: str, dependency: dict[str, Any] | None) -> str:
+    action = "Replace" if dependency else "Upload"
+    upload_form = f"""<form class="review" method="post" action="/review/{run_id}/dependencies" enctype="multipart/form-data">
+  <input type="file" name="file" accept=".csv" required>
+  <button type="submit">{action} dependency CSV</button>
+</form>"""
+
+    if dependency is None:
+        return f"""<div class="card">
+<h2>Dependencies</h2>
+<p class="muted">Upload an edge list to sequence the migration and find applications
+that block a retirement. Required columns: <b>source_app_id</b> and
+<b>target_app_id</b> (the source depends on the target). Optional:
+dependency_type, criticality, protocol, notes.</p>
+{upload_form}
+</div>"""
+
+    summary = dependency["summary"]
+    sequence = dependency["sequence"]
+    stats = dependency.get("stats", {})
+
+    hubs = "".join(
+        f'<div class="risk">• {html.escape(hub["app_id"])} · {html.escape(hub["app_name"])} — '
+        f'{hub["transitive_dependents"]} dependent app(s)</div>'
+        for hub in summary.get("top_dependency_hubs", [])
+        if hub["transitive_dependents"]
+    ) or '<div class="muted">No dependencies recorded between applications yet.</div>'
+
+    blocked = "".join(
+        f'<div class="risk">• {html.escape(item["app_id"])} · {html.escape(item["app_name"])} '
+        f'is blocked by {html.escape(item["active_dependents"])}</div>'
+        for item in summary.get("retire_blocked", [])
+    )
+    blocked_html = (
+        f'<div class="reason"><b>Retirements blocked by active dependents:</b>{blocked}</div>'
+        if blocked
+        else ""
+    )
+
+    rows = "".join(
+        f"""<tr>
+<td>{row['sequence']}</td>
+<td>{html.escape(row['app_id'])} · {html.escape(row['app_name'])}</td>
+<td>{_chip(row['final_r'])}</td>
+<td>{row['dependency_level']}</td>
+<td>{row['transitive_dependents']}</td>
+<td>{"yes" if row['retire_blocked'] else ""}</td>
+</tr>"""
+        for row in sequence
+    )
+
+    unknown = stats.get("unknown_app_ids") or []
+    ignored = stats.get("ignored_unknown_edges") or 0
+    notices = []
+    if ignored:
+        notices.append(
+            f"{ignored} edge(s) ignored because they referenced applications outside this run."
+        )
+    if unknown:
+        notices.append("Unknown application IDs: " + ", ".join(unknown))
+    unknown_html = (
+        '<div class="reason"><b>Dependency cleanup:</b> '
+        + html.escape(" ".join(notices))
+        + "</div>"
+        if notices
+        else ""
+    )
+
+    return f"""<div class="card">
+<h2>Dependencies <span class="count">{summary['total_dependencies']} edges</span></h2>
+<p class="muted">Applications: {summary['total_apps']} · Dependencies: {summary['total_dependencies']} ·
+Cycles: {summary['cycle_count']} · Max dependency level: {summary['max_dependency_level']} ·
+Uploaded: {html.escape(str(dependency.get('uploaded_at') or 'unknown'))}</p>
+<p class="muted"><a href="/review/{run_id}/dependencies/map" target="_blank" rel="noopener">Open dependency graph</a>
+ · <a href="/review/{run_id}/dependencies/export">Download dependency report</a></p>
+<h2 style="margin-top:14px;">Most depended-on applications</h2>
+{hubs}
+{blocked_html}
+{unknown_html}
+<h2 style="margin-top:14px;">Dependency-safe sequence</h2>
+<table><thead><tr><th>#</th><th>Application</th><th>Decision</th><th>Level</th><th>Blast radius</th><th>Retire blocked</th></tr></thead>
+<tbody>{rows}</tbody></table>
+{upload_form}
+</div>"""
+
+
 @app.get("/review/{run_id}", response_class=HTMLResponse)
 def review_run(run_id: str) -> HTMLResponse:
     with db() as connection:
@@ -748,11 +1192,17 @@ def review_run(run_id: str) -> HTMLResponse:
         rows = connection.execute(
             "SELECT * FROM apps WHERE run_id = ? ORDER BY app_id", (run_id,)
         ).fetchall()
+        dependency = _dependency_payload(connection, run_id)
     items = [_serialise(row) for row in rows]
     pending = [item for item in items if item["status"] == "pending_review"]
     reviewed = [item for item in items if item["status"] != "pending_review"]
+    impacts = {
+        row["app_id"]: row for row in (dependency or {}).get("sequence", [])
+    }
 
-    pending_html = "".join(_review_card(item, run_id) for item in pending)
+    pending_html = "".join(
+        _review_card(item, run_id, impacts.get(item["app_id"])) for item in pending
+    )
     if not pending_html:
         pending_html = '<div class="card empty">Nothing pending. Every application has a final decision.</div>'
 
@@ -767,7 +1217,7 @@ def review_run(run_id: str) -> HTMLResponse:
         f"""<div class="card"><h2>Decided</h2>
 <table><thead><tr><th>ID</th><th>Application</th><th>AI</th><th>Final</th><th>Status</th><th>Reviewer</th><th>When</th></tr></thead>
 <tbody>{reviewed_rows}</tbody></table>
-<p style="margin-top:12px;"><a href="/v1/runs/{run_id}/export">Download reviewed CSV</a></p></div>"""
+<p style="margin-top:12px;"><a href="/review/{run_id}/export">Download reviewed CSV</a></p></div>"""
         if reviewed_rows
         else ""
     )
@@ -778,9 +1228,33 @@ def review_run(run_id: str) -> HTMLResponse:
 Auto-approval threshold: {summary['threshold'] * 100:.0f}% · Total: {summary['total']} ·
 Auto-approved: {summary['counts']['auto_approved']} · Reviewed: {summary['counts']['approved'] + summary['counts']['overridden']}</p>
 </div>
+{_dependency_panel(run_id, dependency)}
 {pending_html}
 {reviewed_table}"""
     return _page(f"Review {run_id}", body)
+
+
+@app.post("/review/{run_id}/dependencies", response_class=HTMLResponse)
+async def review_upload_dependencies(
+    run_id: str,
+    file: UploadFile = File(...),
+) -> RedirectResponse:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=422, detail="Empty dependency file.")
+
+    try:
+        frame = pd.read_csv(
+            io.StringIO(raw.decode("utf-8-sig")), keep_default_na=False
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail=f"Could not parse CSV: {exc}") from exc
+
+    with db() as connection:
+        _store_dependencies(
+            connection, run_id, frame, source=f"upload:{file.filename or 'csv'}"
+        )
+    return RedirectResponse(url=f"/review/{run_id}", status_code=303)
 
 
 @app.post("/review/{run_id}/{app_id}", response_class=HTMLResponse)

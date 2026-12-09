@@ -8,3 +8,5 @@ __pycache__/
 r_service.db
 r_service.db-journal
 *_reviewed.csv
+dependency_report.csv
+dependency_map.html

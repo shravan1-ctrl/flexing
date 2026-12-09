@@ -1,0 +1,14 @@
+source_app_id,target_app_id,dependency_type,criticality,protocol,notes
+APP-003,APP-002,API,Critical,HTTPS,Checkout posts payment entries to the core ledger
+APP-003,APP-004,API,Critical,HTTPS,Stock availability check before order confirmation
+APP-003,APP-007,API,High,HTTPS,Order events trigger billing
+APP-007,APP-002,Batch,Critical,SFTP,Nightly settlement files post to the ledger
+APP-006,APP-002,API,Critical,JDBC,General-ledger journals
+APP-006,APP-004,API,High,JDBC,Stock valuation and cost of goods
+APP-011,APP-004,Extract,High,JDBC,Nightly inventory extract for analytics
+APP-004,APP-011,API,Medium,HTTPS,Reorder recommendations written back to inventory
+APP-011,APP-006,Extract,High,JDBC,Finance actuals feed supply-chain models
+APP-009,APP-006,API,Medium,MQTT,Asset telemetry summarised into ERP
+APP-012,APP-009,Stream,High,MQTT,Sensor feed from the factory floor
+APP-001,APP-010,File,Medium,SFTP,HR still imports completion records from the training portal
+APP-008,APP-001,API,Low,HTTPS,Employee lookup for ticket routing

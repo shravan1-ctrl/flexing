@@ -66,6 +66,48 @@ def _print_run(summary: dict[str, Any]) -> None:
     print(f"Review UI:  {DEFAULT_URL}{summary.get('review_url', '/review')}")
 
 
+def _print_dependencies(payload: dict[str, Any]) -> None:
+    summary = payload["summary"]
+    stats = payload.get("stats", {})
+    print(f"Run:        {payload['run_id']}")
+    print(f"Edges:      {summary['total_dependencies']}")
+    print(f"Apps:       {summary['total_apps']}")
+    print(f"Cycles:     {summary['cycle_count']}")
+    print(f"Max level:  {summary['max_dependency_level']}")
+    if stats.get("unknown_app_ids"):
+        print(f"Unknown IDs ignored: {', '.join(stats['unknown_app_ids'])}")
+    hubs = [hub for hub in summary.get("top_dependency_hubs", []) if hub["transitive_dependents"]]
+    if hubs:
+        print("Most depended-on:")
+        for hub in hubs:
+            print(f"  {hub['app_id']:10s} {hub['app_name'][:38]:38s} {hub['transitive_dependents']:3d} dependent(s)")
+    for item in summary.get("retire_blocked", []):
+        print(
+            f"BLOCKED:    {item['app_id']} {item['app_name']} "
+            f"(active dependents: {item['active_dependents']})"
+        )
+    print()
+    print(f"{'#':>3}  {'App':10s} {'Decision':10s} {'Level':>5} {'Blast':>5}  Retire blocked")
+    for row in payload["sequence"]:
+        print(
+            f"{row['sequence']:3d}  {row['app_id']:10s} {row['final_r']:10s} "
+            f"{row['dependency_level']:5d} {row['transitive_dependents']:5d}  "
+            f"{'yes' if row['retire_blocked'] else ''}"
+        )
+
+
+def _upload_edges(client: httpx.Client, run_id: str, path: Path) -> dict[str, Any]:
+    response = client.post(
+        f"/v1/runs/{run_id}/dependencies",
+        params={"source": "cli"},
+        content=path.read_bytes(),
+        headers={"Content-Type": "text/csv"},
+    )
+    if response.status_code != 200:
+        _fail(response)
+    return response.json()
+
+
 def cmd_health(_: argparse.Namespace) -> None:
     with _client(10) as client:
         response = client.get("/v1/health")
@@ -109,6 +151,14 @@ def cmd_classify(args: argparse.Namespace) -> None:
         summary = response.json()
 
     _print_run(summary)
+    if args.edges:
+        edges = Path(args.edges)
+        if not edges.exists():
+            raise SystemExit(f"Dependency file not found: {edges}")
+        with _client(300) as client:
+            payload = _upload_edges(client, summary["run_id"], edges)
+        print()
+        _print_dependencies(payload)
     if args.json:
         print()
         print(response.text)
@@ -178,6 +228,43 @@ def cmd_export(args: argparse.Namespace) -> None:
     print(f"Wrote {out.resolve()} ({len(response.content):,} bytes)")
 
 
+def cmd_deps(args: argparse.Namespace) -> None:
+    with _client(300) as client:
+        if args.edges:
+            path = Path(args.edges)
+            if not path.exists():
+                raise SystemExit(f"Dependency file not found: {path}")
+            payload = _upload_edges(client, args.run, path)
+        else:
+            response = client.get(f"/v1/runs/{args.run}/dependencies")
+            if response.status_code != 200:
+                _fail(response)
+            payload = response.json()
+    _print_dependencies(payload)
+    print(f"Review UI: {DEFAULT_URL}/review/{args.run}")
+    print(f"Graph:     {DEFAULT_URL}/v1/runs/{args.run}/dependencies/map")
+
+
+def cmd_deps_export(args: argparse.Namespace) -> None:
+    with _client() as client:
+        response = client.get(f"/v1/runs/{args.run}/dependencies/export")
+        if response.status_code != 200:
+            _fail(response)
+    out = Path(args.out)
+    out.write_bytes(response.content)
+    print(f"Wrote {out.resolve()} ({len(response.content):,} bytes)")
+
+
+def cmd_deps_map(args: argparse.Namespace) -> None:
+    with _client() as client:
+        response = client.get(f"/v1/runs/{args.run}/dependencies/map")
+        if response.status_code != 200:
+            _fail(response)
+    out = Path(args.out)
+    out.write_text(response.text, encoding="utf-8")
+    print(f"Wrote {out.resolve()} ({len(response.content):,} bytes)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="7 Rs classification + human review client",
@@ -201,6 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     classify.add_argument("--no-verify", action="store_true", help="skip the verifier agent")
     classify.add_argument("--source", default="cli")
     classify.add_argument("--json", action="store_true", help="also print raw JSON")
+    classify.add_argument("--edges", help="optional dependency CSV to attach to the run")
     classify.set_defaults(func=cmd_classify)
 
     runs = sub.add_parser("runs", help="list recent runs")
@@ -223,6 +311,21 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--out", default="reviewed_7rs.csv")
     export.add_argument("--include-pending", action="store_true")
     export.set_defaults(func=cmd_export)
+
+    deps = sub.add_parser("deps", help="upload or show a run's dependency graph")
+    deps.add_argument("run")
+    deps.add_argument("--edges", help="dependency CSV to upload (omit to show current)")
+    deps.set_defaults(func=cmd_deps)
+
+    deps_export = sub.add_parser("deps-export", help="download the dependency report CSV")
+    deps_export.add_argument("run")
+    deps_export.add_argument("--out", default="dependency_report.csv")
+    deps_export.set_defaults(func=cmd_deps_export)
+
+    deps_map = sub.add_parser("deps-map", help="download the interactive dependency map HTML")
+    deps_map.add_argument("run")
+    deps_map.add_argument("--out", default="dependency_map.html")
+    deps_map.set_defaults(func=cmd_deps_map)
 
     return parser
 

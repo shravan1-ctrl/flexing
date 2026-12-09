@@ -121,17 +121,16 @@ def map_dependency_columns(frame: pd.DataFrame) -> pd.DataFrame:
     return mapped.loc[:, list(DEPENDENCY_COLUMNS)]
 
 
-def load_dependencies(
-    path: str | Path,
+def load_dependencies_frame(
+    raw: pd.DataFrame,
     app_ids: Iterable[str] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Load, normalise and clean a dependency CSV.
+    """Normalise and clean an in-memory dependency frame.
 
     Returns the cleaned edge list plus stats (unknown references, self loops and
     duplicate edges removed). Unknown applications are reported, not fatal.
     """
 
-    raw = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False)
     frame = map_dependency_columns(raw)
 
     for column in frame.columns:
@@ -175,6 +174,16 @@ def load_dependencies(
         "duplicate_edges_removed": duplicates,
         "unknown_app_ids": sorted(unknown),
     }
+
+
+def load_dependencies(
+    path: str | Path,
+    app_ids: Iterable[str] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Load, normalise and clean a dependency CSV from disk."""
+
+    raw = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False)
+    return load_dependencies_frame(raw, app_ids)
 
 
 def _strongly_connected_components(nodes: Sequence[str], adjacency: Mapping[str, set[str]]):
@@ -454,12 +463,17 @@ def _force_layout(
     return {node: (value[0], value[1]) for node, value in positions.items()}
 
 
-def write_graph_html(report: pd.DataFrame, out_path: str | Path, title: str) -> Path:
-    """Render an interactive dependency graph coloured by final 7R."""
+def render_graph_html(
+    report: pd.DataFrame,
+    title: str,
+    edges: Sequence[tuple[str, str]] | None = None,
+) -> str:
+    """Return an interactive dependency graph coloured by final 7R."""
 
-    out_path = Path(out_path)
     nodes = report["app_id"].tolist()
-    edges = list(report.attrs.get("direct_edges", []))
+    if edges is None:
+        edges = list(report.attrs.get("direct_edges", []))
+    edges = list(edges)
     positions = _force_layout(nodes, edges)
 
     edge_x: list[float | None] = []
@@ -555,8 +569,19 @@ def write_graph_html(report: pd.DataFrame, out_path: str | Path, title: str) -> 
         height=720,
     )
 
+    return figure.to_html(
+        include_plotlyjs="cdn",
+        full_html=True,
+        config={"displayModeBar": False, "responsive": True},
+    )
+
+
+def write_graph_html(report: pd.DataFrame, out_path: str | Path, title: str) -> Path:
+    """Write the interactive dependency graph to an HTML file."""
+
+    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.write_html(out_path, include_plotlyjs="cdn", full_html=True)
+    out_path.write_text(render_graph_html(report, title), encoding="utf-8")
     return out_path
 
 

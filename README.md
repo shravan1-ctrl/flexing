@@ -17,12 +17,13 @@ immediately. Live AI (OpenAI / Gemini-compatible) is opt-in from the sidebar.
 | `app.py` | Polished Streamlit dashboard (KPIs, Plotly chart, filters, cards, overrides, CSV export). |
 | `classifier.py` | Classification engine: deterministic Smart Demo rules + Live AI JSON contract + hard guardrail. |
 | `discovery_sample.csv` | 12 realistic enterprise applications covering all 7 Rs. |
-| `r_service.py` | HTTP service: two-agent classification, confidence/compliance gate, review queue, audit trail, reviewed CSV export. |
-| `r_client.py` | CLI client for the service (`serve`, `classify`, `pending`, `review`, `export`). |
+| `dependency_sample.csv` | 13 dependency edges across the sample apps (includes one cycle and one blocked retirement). |
+| `r_service.py` | HTTP service: two-agent classification, confidence/compliance gate, review queue, dependency graph, audit trail, reviewed CSV export. |
+| `r_client.py` | CLI client for the service (`serve`, `classify`, `deps`, `pending`, `review`, `export`). |
 | `r_agents.py` | Classifier agent + verifier agent over any OpenAI-compatible gateway. |
 | `discovery_schema.py` | Maps common inventory/CMDB headers onto the 10-column discovery schema. |
-| `dependency_map.py` | Phase 2: dependency graph, blast radius, cycles and migration order (not yet wired to the dashboard). |
-| `requirements.txt` | streamlit, pandas, plotly, openai, python-dotenv, fastapi, uvicorn, httpx. |
+| `dependency_map.py` | Dependency engine: direct/transitive dependents, blast radius, cycles, blocked retirements and migration order. |
+| `requirements.txt` | streamlit, pandas, plotly, openai, python-dotenv, fastapi, uvicorn, httpx, python-multipart. |
 | `.streamlit/config.toml` | Demo theme and headless server settings. |
 | `run_demo.ps1` | One-command launcher on Windows. |
 
@@ -164,6 +165,45 @@ risks, the verifier's opinion, and why the row needs a human. Every decision is
 recorded in an audit table with reviewer, comment and timestamp. Exports default to
 decided rows only.
 
+### Dependency mapping
+
+Attach an edge list to a run to sequence the migration and expose hidden coupling.
+Direction: the **source depends on the target**, so the target must be available
+(and normally migrated) first.
+
+```powershell
+# attach edges at classification time
+python r_client.py classify inventory.csv --edges dependency_sample.csv
+
+# or add/replace them on an existing run
+python r_client.py deps run_abc123 --edges dependency_sample.csv
+
+# show the current graph without changing it
+python r_client.py deps run_abc123
+
+# download the per-app report and the interactive graph
+python r_client.py deps-export run_abc123 --out dependency_report.csv
+python r_client.py deps-map run_abc123 --out dependency_map.html
+```
+
+The graph engine reports:
+
+* **Dependency-safe sequence** — targets before the applications that call them.
+* **Blast radius** — every application that transitively depends on each app.
+* **Cycles** — strongly connected groups that must be cut over together.
+* **Blocked retirements** — a `Retire` decision that still has active dependents.
+* **Hubs** — the most depended-on applications, i.e. the real sequencing anchors.
+
+`dependency_sample.csv` is built for the 12-app sample and deliberately contains a
+three-app cycle (inventory ↔ ERP ↔ analytics) and a blocked retirement: the dead
+training portal (`APP-010`) is still read by HR (`APP-001`) and helpdesk (`APP-008`).
+The core ledger (`APP-002`) is the hub with seven transitive dependents.
+
+Edges are also uploaded from the review page, which then renders the sequence,
+hubs and blocked retirements alongside the decision queue. The report is recomputed
+from the latest decisions, so overriding an application immediately changes the
+sequence and retirement warnings.
+
 ### Gate rules
 
 | Condition | Result |
@@ -182,11 +222,17 @@ decided rows only.
 | `POST` | `/v1/runs` | Classify a JSON batch |
 | `GET` | `/v1/runs/{run}/apps?status=pending_review` | List rows and gate reasons |
 | `POST` | `/v1/runs/{run}/apps/{id}/review` | Approve or override with reviewer and comment |
+| `POST` | `/v1/runs/{run}/dependencies` | Upload/replace edges as CSV or JSON |
+| `GET` | `/v1/runs/{run}/dependencies` | Sequence, hubs, cycles, blocked retirements |
+| `GET` | `/v1/runs/{run}/dependencies/export` | Per-application dependency report CSV |
+| `GET` | `/v1/runs/{run}/dependencies/map` | Interactive dependency graph (HTML) |
 | `GET` | `/v1/runs/{run}/export` | Reviewed CSV (`include_pending=true` to include all) |
 | `GET` | `/review/{run}` | Browser review queue |
 
 Set `R_API_KEY` to require `X-API-Key` on `/v1/*` calls, and `R_SERVICE_DB` to move
-the SQLite audit database.
+the SQLite audit database. The browser routes under `/review/*` (queue, reviewed CSV,
+dependency report, graph) are not key-protected, so expose the service only inside
+your network or behind SSO/reverse proxy.
 
 ## Deploy a live URL (Streamlit Community Cloud)
 
@@ -210,8 +256,9 @@ python -m streamlit run app.py --server.port 8501 --server.address 0.0.0.0
 
 * The sample data is fictional and exists only to demonstrate all seven patterns.
 * The Streamlit dashboard stores uploads and overrides in the session only; nothing is persisted.
-* The dashboard needs no database. The optional review service stores runs and the audit
-  trail in a local SQLite file (`R_SERVICE_DB`, default `./r_service.db`).
+* The dashboard needs no database. The optional review service stores runs, decisions,
+  dependency edges and the audit trail in a local SQLite file (`R_SERVICE_DB`, default
+  `./r_service.db`).
 * The review UI has no built-in login. Run the service inside your network, or put it
   behind your SSO/reverse proxy before exposing it. `/v1/*` API calls can require
   `X-API-Key` via `R_API_KEY`.
