@@ -613,27 +613,25 @@ def _is_guardrail(row: Mapping[str, Any]) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def _score_row(
+def _contributions(
     row: Mapping[str, Any],
-) -> tuple[dict[str, float], dict[str, list[str]], list[str]]:
-    """Apply the deterministic rule book and return scores, evidence and gaps."""
+) -> tuple[list[tuple[str, float, str]], list[str]]:
+    """Return every scoring contribution as (R, weight, note), plus data gaps.
+
+    This is the single source of truth for the demo engine: ``_score_row``
+    aggregates it, and ``explain_row`` exposes it without duplicating rules.
+    """
 
     users_known = _has_number(row, "active_users_90d")
     cpu_known = _has_number(row, "avg_cpu_pct")
     users = _number(row.get("active_users_90d"), 0.0) if users_known else 0.0
     cpu = _number(row.get("avg_cpu_pct"), 0.0) if cpu_known else 0.0
-    scores = dict(PRIORS)
-    evidence: dict[str, list[str]] = {r: [] for r in SEVEN_RS}
-
-    def add(r: str, weight: float, note: str) -> None:
-        scores[r] += weight
-        if note not in evidence[r]:
-            evidence[r].append(note)
+    items: list[tuple[str, float, str]] = []
 
     for rule in RULES:
         haystack = _text(row) if rule.field == "all" else _field_text(row, rule.field)
         if haystack and re.search(rule.pattern, haystack, re.IGNORECASE):
-            add(rule.r, rule.weight, rule.note)
+            items.append((rule.r, rule.weight, rule.note))
 
     # Numeric / utilisation signals ------------------------------------------------
     # Only score signals the inventory actually provides. Missing values are
@@ -641,45 +639,74 @@ def _score_row(
     # silently treated as zero usage.
     if users_known:
         if users <= 0:
-            add("Retire", 6.0, "no active users were recorded in the last 90 days")
+            items.append(("Retire", 6.0, "no active users were recorded in the last 90 days"))
             if cpu_known and cpu <= 2:
-                add("Retire", 1.5, "compute utilisation is effectively zero")
+                items.append(("Retire", 1.5, "compute utilisation is effectively zero"))
         elif users <= 2:
-            add("Retire", 1.5, "only a token number of users remain active")
+            items.append(("Retire", 1.5, "only a token number of users remain active"))
 
     if cpu_known:
         if cpu >= 80:
-            add(
-                "Refactor",
-                2.5,
-                f"average CPU of {_fmt_pct(cpu)} shows the current footprint is capacity-constrained",
+            items.append(
+                (
+                    "Refactor",
+                    2.5,
+                    f"average CPU of {_fmt_pct(cpu)} shows the current footprint is capacity-constrained",
+                )
             )
         elif cpu >= 60:
-            add(
-                "Refactor",
-                1.0,
-                f"elevated average CPU of {_fmt_pct(cpu)} signals capacity pressure",
+            items.append(
+                (
+                    "Refactor",
+                    1.0,
+                    f"elevated average CPU of {_fmt_pct(cpu)} signals capacity pressure",
+                )
             )
         elif cpu < 40:
-            add("Rehost", 0.5, "utilisation is low enough to right-size on arrival")
+            items.append(("Rehost", 0.5, "utilisation is low enough to right-size on arrival"))
 
     if users_known and users >= 10_000:
-        add(
-            "Refactor",
-            1.5,
-            f"a user base of {_fmt_int(users)} amplifies the benefit of elastic scaling",
+        items.append(
+            (
+                "Refactor",
+                1.5,
+                f"a user base of {_fmt_int(users)} amplifies the benefit of elastic scaling",
+            )
         )
 
     # Compliance-driven signals ----------------------------------------------------
     compliance = _clean(row.get("compliance_notes", "")).lower()
     if "pci" in compliance and "residency" in compliance:
-        add("Retain", 1.0, "combined PCI-DSS and residency obligations narrow the landing-zone options")
+        items.append(
+            (
+                "Retain",
+                1.0,
+                "combined PCI-DSS and residency obligations narrow the landing-zone options",
+            )
+        )
 
     missing: list[str] = []
     if not users_known:
         missing.append("active_users_90d")
     if not cpu_known:
         missing.append("avg_cpu_pct")
+
+    return items, missing
+
+
+def _score_row(
+    row: Mapping[str, Any],
+) -> tuple[dict[str, float], dict[str, list[str]], list[str]]:
+    """Apply the deterministic rule book and return scores, evidence and gaps."""
+
+    items, missing = _contributions(row)
+    scores = dict(PRIORS)
+    evidence: dict[str, list[str]] = {r: [] for r in SEVEN_RS}
+
+    for r, weight, note in items:
+        scores[r] += weight
+        if note not in evidence[r]:
+            evidence[r].append(note)
 
     return scores, evidence, missing
 
@@ -694,6 +721,71 @@ def _confidence(winner_score: float, margin: float) -> float:
         + 0.02 * math.log1p(max(winner_score, 0.0))
     )
     return round(min(0.97, max(0.58, raw)), 2)
+
+
+def explain_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Explain one demo-mode decision without calling any model.
+
+    Returns the winner, the full score table, every weighted contribution and
+    the confidence arithmetic behind it. The guardrail short-circuits scoring,
+    exactly as it does in :func:`_demo_classify`.
+    """
+
+    app_id = _clean(row.get("app_id"))
+    app_name = _clean(row.get("app_name"))
+
+    if _is_guardrail(row):
+        note = "0 active users and <=2% CPU triggered the hard decommission guardrail"
+        return {
+            "app_id": app_id,
+            "app_name": app_name,
+            "guardrail": True,
+            "winner": "Retire",
+            "confidence_score": GUARDRAIL_CONFIDENCE,
+            "runner_up": None,
+            "margin": None,
+            "missing": [],
+            "scores": {},
+            "priors": dict(PRIORS),
+            "contributions": {},
+            "evidence": [note],
+            "reasoning": _build_reasoning(row, "Retire", [note], True, []),
+            "migration_risks": _build_risks(row, "Retire", True),
+        }
+
+    items, missing = _contributions(row)
+    scores = dict(PRIORS)
+    for r, weight, _ in items:
+        scores[r] += weight
+
+    ranked = sorted(SEVEN_RS, key=lambda r: (scores[r], PRIORS[r]), reverse=True)
+    winner, runner_up = ranked[0], ranked[1]
+    margin = round(scores[winner] - scores[runner_up], 2)
+    confidence = _confidence(scores[winner], margin)
+    if missing:
+        confidence = min(confidence, 0.70)
+
+    contributions: dict[str, list[dict[str, Any]]] = {r: [] for r in SEVEN_RS}
+    for r, weight, note in items:
+        contributions[r].append({"weight": round(weight, 2), "note": note})
+
+    notes = [entry["note"] for entry in contributions[winner]]
+    return {
+        "app_id": app_id,
+        "app_name": app_name,
+        "guardrail": False,
+        "winner": winner,
+        "confidence_score": confidence,
+        "runner_up": runner_up,
+        "margin": margin,
+        "missing": missing,
+        "scores": {r: round(scores[r], 2) for r in ranked},
+        "priors": dict(PRIORS),
+        "contributions": contributions,
+        "evidence": notes,
+        "reasoning": _build_reasoning(row, winner, notes, False, missing),
+        "migration_risks": _build_risks(row, winner, False),
+    }
 
 
 def _usage_caveat(missing: Sequence[str]) -> str:
@@ -1094,5 +1186,6 @@ __all__ = [
     "GUARDRAIL_CONFIDENCE",
     "classify_application",
     "classify_portfolio",
+    "explain_row",
     "validate_credentials",
 ]

@@ -8,6 +8,9 @@ Typical use from your discovery tool::
     # 2. classify a discovery CSV (demo engine needs no API key)
     python r_client.py classify inventory.csv --threshold 0.9
 
+    # 2b. see exactly why one row scored the way it did (no service needed)
+    python r_client.py explain inventory.csv --app-id APP-002
+
     # 3. see what needs a human decision
     python r_client.py pending run_abc123
 
@@ -30,8 +33,10 @@ Configuration (environment variables):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +50,7 @@ try:  # optional: honour a local .env when the CLI is run directly
 except ImportError:  # pragma: no cover - python-dotenv is optional at runtime
     pass
 
+from classifier import explain_row
 from discovery_schema import frame_to_records, map_frame
 
 DEFAULT_URL = os.getenv("R_SERVICE_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -209,6 +215,70 @@ def cmd_classify(args: argparse.Namespace) -> None:
         print(response.text)
 
 
+def _print_explanation(payload: dict[str, Any]) -> None:
+    print(f"{payload['app_id']}  {payload['app_name']}")
+    print()
+
+    if payload["guardrail"]:
+        print("Guardrail   Retire at 99%")
+        print("            0 active users and <=2% CPU, so scoring is skipped and no model is called.")
+        print("            Only a compliance scope can still route this to a human.")
+        print()
+        print(payload["reasoning"])
+        return
+
+    scores = payload["scores"]
+    confidence = payload["confidence_score"]
+    print(f"Decision    {payload['winner']} at {int(round(confidence * 100))}%")
+    print(f"Runner-up   {payload['runner_up']} at {scores[payload['runner_up']]:.2f}")
+    print(f"Margin      {payload['margin']:.2f}")
+    if payload["missing"]:
+        print(f"Missing     {', '.join(payload['missing'])} — confidence capped at 70%")
+    print()
+
+    print("Scores (prior included)")
+    width = max(len(name) for name in scores)
+    for name, score in scores.items():
+        print(f"  {name:<{width}}  {score:6.2f}")
+        for item in payload["contributions"][name]:
+            prefix = f"      +{item['weight']:.2f}  "
+            print(
+                textwrap.fill(
+                    item["note"],
+                    width=96,
+                    initial_indent=prefix,
+                    subsequent_indent=" " * len(prefix),
+                )
+            )
+
+    print()
+    print("Risks")
+    for risk in payload["migration_risks"][:4]:
+        print(textwrap.fill(risk, width=96, initial_indent="  - ", subsequent_indent="    "))
+
+
+def cmd_explain(args: argparse.Namespace) -> None:
+    path = Path(args.csv)
+    if not path.exists():
+        raise SystemExit(f"CSV not found: {path}")
+
+    raw = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False)
+    mapped, _ = map_frame(raw, _parse_mapping(args.map))
+    app_ids = mapped["app_id"].astype(str)
+
+    if args.app_id not in set(app_ids):
+        known = ", ".join(list(app_ids)[:12]) or "(none)"
+        raise SystemExit(f"app_id {args.app_id!r} not found in {path.name}. Known ids: {known}")
+
+    row = mapped.loc[app_ids == args.app_id].iloc[0]
+    payload = explain_row(row.to_dict())
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return
+    _print_explanation(payload)
+
+
 def cmd_runs(_: argparse.Namespace) -> None:
     with _client() as client:
         response = client.get("/v1/runs")
@@ -345,6 +415,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     runs = sub.add_parser("runs", help="list recent runs")
     runs.set_defaults(func=cmd_runs)
+
+    explain = sub.add_parser(
+        "explain",
+        help="show why one application scored the way it did (local, no service)",
+    )
+    explain.add_argument("csv")
+    explain.add_argument("--app-id", required=True, dest="app_id")
+    explain.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        metavar="TARGET=SOURCE",
+        help="map a source header onto a schema field, e.g. --map app_id=\"CI Number\"",
+    )
+    explain.add_argument("--json", action="store_true", help="print the full breakdown as JSON")
+    explain.set_defaults(func=cmd_explain)
 
     pending = sub.add_parser("pending", help="list applications awaiting review")
     pending.add_argument("run")
